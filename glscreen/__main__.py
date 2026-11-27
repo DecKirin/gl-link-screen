@@ -29,6 +29,7 @@ def main():
     ap.add_argument("--cert", default="/etc/gl-link/tls/cert.pem")
     ap.add_argument("--fb", default="/dev/fb0")
     ap.add_argument("--touch", default="/dev/input/event0")
+    ap.add_argument("--power-key", default="/dev/input/event1")
     ap.add_argument("--preview", metavar="DIR")
     args = ap.parse_args()
     try:
@@ -38,12 +39,14 @@ def main():
         sys.exit(f"glscreen: no token ({e}). Pair the screen: gllinkd devices local screen")
     client = Client(args.api, token, args.cert if args.api.startswith("https") else None)
     store = Store(client)
-    app = App(store, TABS)
     if args.preview:
-        preview(app, store, args.preview)
+        preview(App(store, TABS), store, args.preview)
         return
     from .hw import Panel, Touch
-    run(app, Panel(args.fb), Touch(args.touch))
+    from .power import Display, GlScreenObject, PowerKey, Settings
+    app = App(store, TABS, Settings(), Display())
+    GlScreenObject(on_reload=app.reload_settings, on_wake=app.wake)
+    run(app, Panel(args.fb), Touch(args.touch), PowerKey(args.power_key))
 
 
 def preview(app, store, out):
@@ -72,6 +75,29 @@ def preview(app, store, out):
         app.stacks[3].append(Thread(app, convs[0]["last"].get("peer")))
         shot("8-thread")
         app.stacks[3][1:] = []
+    from .pages.alerts import Alerts
+    from .pages.keyboard import Keyboard
+    from .pages.repeater import Repeater
+    from .pages.vpn import Vpn
+    from .pages.wifi import Wifi
+    app.tab = 4
+    for n, page in (("11-wifi", Wifi(app)), ("12-vpn", Vpn(app)), ("13-alerts", Alerts(app)),
+                    ("15-keyboard", Keyboard(app, "Password for Cabin", "Join", None, True, 8))):
+        app.stacks[4][1:] = [page]
+        shot(n)
+    rep = Repeater(app, back="More")
+    try:
+        rep.result = store.client.call("GET", "/v1/wan/repeater/networks", timeout=30)
+    except Exception as e:
+        rep.error = str(e)
+    app.stacks[4][1:] = [rep]
+    shot("14-repeater")
+    app.stacks[4][1:] = []
+    from .lock import Lock
+    app.lock = Lock("0000")
+    app.lock.entry = "00"
+    shot("16-lock")
+    app.lock = None
     app.tab = 1
     app.confirm("Use eSIM?", "Cellular data drops for a few seconds while the modem switches.",
                 "Switch", None)

@@ -32,5 +32,10 @@ class Internet(Page):
                          "detail": i.get("detail") or ("Not connected" if not i.get("available") else None)})
         p.section("Uplinks")
         p.group(rows)
+        p.button("Wi-Fi Repeater…", self._repeater)
         if wan.get("policy") == "failover":
             p.note("The first one online carries the internet; the others wait in this order.")
+
+    def _repeater(self):
+        from .repeater import Repeater
+        self.app.push(Repeater(self.app, back="Internet"))

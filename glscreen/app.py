@@ -8,6 +8,7 @@ alert), then runs under a spinner, and says how it went.
 import math
 import threading
 import time
+import traceback
 
 from PIL import Image, ImageDraw
 
@@ -53,7 +54,14 @@ class Page:
         key = (self.store.version, self.version, self.app.minute)
         if key != self._key:
             p = Painter()
-            self.paint(p)
+            try:
+                self.paint(p)
+            except Exception:
+                # One page failing mustn't take the screen down: say so on the page.
+                traceback.print_exc()
+                p = Painter()
+                p.large_title(self.title or "Page")
+                p.note("This page couldn't be drawn. The log has why.", t.ORANGE)
             self._layer = p.finish(VIEW_H)
             self._key = key
         return self._layer
@@ -67,8 +75,15 @@ class Page:
 
 
 class App:
-    def __init__(self, store, tabs):
+    def __init__(self, store, tabs, settings=None, display=None):
         self.store = store
+        self.settings = settings
+        self.display = display
+        self.asleep = False
+        self.lock = None
+        self.swallow = False
+        self.last_touch = time.monotonic()
+        self.alerts_seen = 0
         self.stacks = [[cls(self)] for cls in tabs]
         self.tab = 0
         self.dirty = True
@@ -82,6 +97,56 @@ class App:
         self.toast = None
         self._shown_version = None
         self.top.appear()
+        if settings and settings.passcode:
+            from .lock import Lock
+            self.lock = Lock(settings.passcode)
+
+    # -- sleep, wake and the lock ---------------------------------------------------------
+
+    def sleep(self):
+        if self.asleep:
+            return
+        self.asleep = True
+        self.store.paused = True
+        if self.display:
+            self.display.sleep()
+        if self.settings and self.settings.passcode:
+            from .lock import Lock
+            self.lock = Lock(self.settings.passcode)
+        self.dialog = None
+        self.drag = None
+
+    def wake(self):
+        self.last_touch = time.monotonic()
+        if not self.asleep:
+            return
+        self.asleep = False
+        self.store.paused = False
+        self.store.refresh()
+        self.dirty = True
+        if self.display:
+            self.display.wake(self.settings.brightness if self.settings else 100)
+
+    def power(self, kind):
+        if kind == "tap":
+            if self.asleep:
+                self.wake()
+            else:
+                self.sleep()
+        elif kind == "hold":
+            self.wake()
+            if not self.lock:
+                from .pages.more import use_gl_screen
+                use_gl_screen(self)
+
+    def reload_settings(self):
+        if self.settings:
+            self.settings.load()
+            if not self.settings.passcode:
+                self.lock = None
+            if self.display and not self.asleep:
+                self.display.wake(self.settings.brightness)
+            self.dirty = True
 
     # -- navigation ---------------------------------------------------------------------
 
@@ -145,6 +210,28 @@ class App:
     # -- touch ----------------------------------------------------------------------------
 
     def handle(self, kind, x, y, ts):
+        if kind == "down":
+            self.last_touch = time.monotonic()
+        if self.asleep:
+            # A touch on a dark screen only wakes it.
+            if kind == "down":
+                self.wake()
+                self.swallow = True
+            return
+        if self.swallow:
+            if kind == "up":
+                self.swallow = False
+            return
+        if self.lock:
+            if kind == "down":
+                self.lock.pressed = self.lock.key_at(x, y)
+            elif kind == "up":
+                self.lock.pressed = None
+                if self.lock.tap(x, y):
+                    self.lock = None
+                    self.store.refresh()
+            self.dirty = True
+            return
         if self.busy:
             return
         if kind == "down":
@@ -268,6 +355,18 @@ class App:
         if self.store.version != self._shown_version:
             self._shown_version = self.store.version
             self.dirty = True
+        alerts = self.store.live_alerts
+        if len(alerts) > self.alerts_seen:
+            # Something needs attention: light the screen and say what.
+            self.alerts_seen = len(alerts)
+            self.wake()
+            self.say(alerts[-1].get("title", "Alert"), t.ORANGE, 5)
+        s = self.settings
+        if s and not s.always_on and not self.asleep and not self.busy \
+                and now - self.last_touch > s.timeout:
+            self.sleep()
+        if self.lock and self.lock.moving():
+            moving = True
         return moving or self.drag is not None
 
     def _page_at(self, img, page, x):
@@ -278,6 +377,9 @@ class App:
 
     def frame(self):
         img = Image.new("RGB", (t.W, t.H), t.BG)
+        if self.lock:
+            self.lock.paint(img)
+            return img
         a, d = self.anim, self.drag
         stack = self.stacks[self.tab]
         if a and a["kind"] == "pager":
@@ -446,13 +548,31 @@ class App:
         dr.text(img, (t.W / 2, y0 + 58), label, t.CAPTION, t.LABEL2, anchor="ms", max_w=w - 16)
 
 
-def run(app, panel, touch):
-    """The screen's loop: touches in, frames out; idle, it draws only on a change."""
+def run(app, panel, touch, power=None):
+    """The screen's loop: touches in, frames out; idle, it draws only on a change, and dark,
+    not at all."""
     last = 0.0
+    dark = False
+    if app.display:
+        app.display.wake(app.settings.brightness if app.settings else 100)
     while True:
         now = time.monotonic()
+        while power and not power.events.empty():
+            app.power(power.events.get_nowait())
         while not touch.events.empty():
-            app.handle(*touch.events.get_nowait())
+            try:
+                app.handle(*touch.events.get_nowait())
+            except Exception:
+                traceback.print_exc()
+        if app.asleep:
+            if not dark:
+                # Black before the panel sleeps: waking never flashes what was there.
+                panel.show(Image.new("RGB", (t.W, t.H), t.BG))
+                dark = True
+            app.step(now)
+            time.sleep(0.05)
+            continue
+        dark = False
         moving = app.step(now)
         if moving or app.dirty:
             if now - last >= FRAME or app.dirty:

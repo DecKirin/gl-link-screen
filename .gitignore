@@ -8,3 +8,4 @@ weather_*.json
 packages/*.ipk
 __pycache__/
 *.pyc
+build/
