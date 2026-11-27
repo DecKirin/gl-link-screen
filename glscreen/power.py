@@ -162,22 +162,33 @@ class GlScreenObject:
             import ubus  # python3-ubus
         except ImportError:
             return
-        try:
-            ubus.connect()
+        while True:
+            try:
+                self._serve(ubus)
+            except Exception as e:  # a lost ubus connection mustn't take the screen down
+                print(f"gl_screen object: {e}; trying again in 30 s", file=sys.stderr)
+            try:
+                ubus.disconnect()
+            except Exception:
+                pass
+            time.sleep(30)
 
-            def set_(handler, data):
-                method = (data or {}).get("method")
-                if method == "reload":
-                    self.on_reload()
-                elif method == "usb_otg":
-                    self.on_wake()
-                else:
-                    print(f"gl_screen: ignored {method!r}", file=sys.stderr)
-                handler.reply({})
+    def _serve(self, ubus):
+        ubus.connect()
 
-            ubus.add("gl_screen", {"set": {"method": set_,
-                                           "signature": {"method": ubus.BLOBMSG_TYPE_STRING}}})
-            while True:
-                ubus.loop(1000)
-        except Exception as e:  # a lost ubus connection mustn't take the screen down
-            print(f"gl_screen object: {e}", file=sys.stderr)
+        def set_(handler, data):
+            method = (data or {}).get("method")
+            if method == "reload":
+                self.on_reload()
+            elif method == "usb_otg":
+                self.on_wake()
+            else:
+                print(f"gl_screen: ignored {method!r}", file=sys.stderr)
+            handler.reply({})
+
+        # GL's own screen may still hold the name for a moment as it stops: retried.
+        ubus.add("gl_screen", {"set": {"method": set_,
+                                       "signature": {"method": ubus.BLOBMSG_TYPE_STRING}}})
+        print("gl_screen object: answering on ubus", file=sys.stderr, flush=True)
+        while True:
+            ubus.loop(1000)

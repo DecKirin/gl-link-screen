@@ -3,10 +3,27 @@
 # to GL's own screen, so a bug never leaves it dark: a run of 5 minutes counts as healthy.
 # (After robavionix/gl-e5800-dashboard's run.sh.)
 child=""
-trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT
+# python3-ubus (libubox's uloop) catches SIGTERM for itself, so a TERM alone may not end
+# glscreen: a second later, KILL.
+stop_child() {
+    [ -n "$child" ] || return 0
+    kill -TERM "$child" 2>/dev/null
+    n=0
+    while kill -0 "$child" 2>/dev/null && [ "$n" -lt 10 ]; do sleep 0.1; n=$((n + 1)); done
+    kill -KILL "$child" 2>/dev/null
+}
+# One glscreen at a time: any left from before (a stop that didn't end it) goes first.
+strays() {
+    for p in $(pgrep -f "python3 -m glscreen"); do
+        [ "$p" != "$child" ] && kill -KILL "$p" 2>/dev/null
+    done
+    return 0
+}
+trap 'stop_child; exit 0' TERM INT
 fails=0
 while true; do
     started=$(date +%s)
+    strays
     PYTHONPATH=/usr/share/gl-link-screen python3 -m glscreen &
     child=$!
     wait "$child"
