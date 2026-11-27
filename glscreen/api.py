@@ -168,8 +168,9 @@ SOURCES = {
     "wifi": ("/v1/wifi", 30),
     "vpn": ("/v1/vpn", 30),
     "alerts": ("/v1/alerts", 60),
+    "ext": ("/v1/ext", 15),               # router extensions: their entities and cards
 }
-LIVE_EVERY = {"snapshot": 60, "wifi": 120}
+LIVE_EVERY = {"snapshot": 60, "wifi": 120, "ext": 120}
 
 
 class Store:
@@ -227,6 +228,10 @@ class Store:
                 snap["system"] = data
             elif kind == "wifi.changed":
                 self.data["wifi"] = data
+            elif kind == "ext.changed":
+                exts = [x for x in (self.data.get("ext") or []) if x.get("id") != data.get("id")]
+                exts.append(data)
+                self.data["ext"] = sorted(exts, key=lambda x: x.get("name", ""))
             elif kind == "alert.raised":
                 self.live_alerts.append(data)
                 self.updated.pop("alerts", None)

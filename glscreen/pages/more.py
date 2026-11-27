@@ -17,7 +17,7 @@ def use_gl_screen(app):
 class More(Page):
     title = "More"
     tab_icon = "ellipsis"
-    sources = ("settings", "snapshot", "wifi", "vpn", "alerts")
+    sources = ("settings", "snapshot", "wifi", "vpn", "alerts", "ext")
 
     def paint(self, p):
         p.large_title("More")
@@ -38,6 +38,14 @@ class More(Page):
             {"icon": "bell", "icon_tint": t.RED, "label": "Alerts",
              "value": str(len(alerts)) if alerts else None, "tap": self._open("alerts")},
         ])
+        from .extensions import Extension, extensions, icon_of
+        exts = extensions(self.store)
+        if exts:
+            p.section("Extensions")
+            p.group([{"icon": icon_of(x.get("symbol")), "icon_tint": t.TEAL, "label": x.get("name"),
+                      "value": {"running": None, "off": "Off", "crashed": "Stopped"}.get(x.get("state"), "…"),
+                      "detail": x.get("status"),
+                      "tap": lambda i=x["id"]: self.app.push(Extension(self.app, i))} for x in exts])
         p.section("This Screen")
         p.group([
             {"icon": "monitor-smartphone", "icon_tint": t.BLUE, "label": "Use GL's Screen",

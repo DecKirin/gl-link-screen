@@ -58,6 +58,22 @@ def circle(img, cx, cy, r, fill):
     img.paste(Image.new("RGB", (size, size), fill), (round(cx - size / 2), round(cy - size / 2)), m)
 
 
+def clean(s):
+    """Text as the panel's fonts can draw it: a flag emoji (two regional indicators, common in
+    proxy node names) becomes its country code, "🇭🇰" → "HK"; other emoji, which no font
+    here has, are left out."""
+    out = []
+    for ch in str(s):
+        o = ord(ch)
+        if 0x1F1E6 <= o <= 0x1F1FF:
+            out.append(chr(o - 0x1F1E6 + ord("A")))
+        elif o in (0xFE0F, 0x200D) or 0x1F300 <= o <= 0x1FAFF or 0x2600 <= o <= 0x27BF:
+            continue
+        else:
+            out.append(ch)
+    return " ".join("".join(out).split())
+
+
 def _is_cjk(s):
     return any(ord(c) >= 0x2E80 for c in s)
 
@@ -85,14 +101,15 @@ def fit(s, style, max_w):
 
 def text(img, xy, s, style=t.BODY, fill=t.LABEL, anchor="ls", max_w=None):
     """Draws `s` (anchor as Pillow's: l/m/r and a/m/s/d); returns its width."""
-    s = fit(str(s), style, max_w)
+    s = fit(clean(s), style, max_w)
     f = face(style, s)
     ImageDraw.Draw(img).text(xy, s, font=f, fill=fill, anchor=anchor)
     return f.getlength(s)
 
 
 def width(s, style=t.BODY):
-    return face(style, s).getlength(str(s))
+    s = clean(s)
+    return face(style, s).getlength(s)
 
 
 def icon(img, cx, cy, name, size=14, fill=t.LABEL):

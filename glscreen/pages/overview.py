@@ -9,7 +9,7 @@ from .common import health_of, in_use, slot_tile
 class Overview(Page):
     title = "Overview"
     tab_icon = "gauge"
-    sources = ("snapshot", "wan", "health")
+    sources = ("snapshot", "wan", "health", "ext")
 
     def paint(self, p):
         snap = self.store.get("snapshot") or {}
@@ -25,6 +25,8 @@ class Overview(Page):
         tiles.append({"icon": "clock", "tint": t.INDIGO, "caption": "Uptime",
                       "value": fmt.span(system.get("uptime_s")) if system.get("uptime_s") else "—",
                       "detail": f"Firmware {system['firmware']}" if system.get("firmware") else ""})
+        from .extensions import card_tiles
+        tiles.extend(card_tiles(self.app))
         p.tiles([x for x in tiles if x])
 
     def _internet(self):
