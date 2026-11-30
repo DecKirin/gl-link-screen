@@ -17,7 +17,7 @@ def use_gl_screen(app):
 class More(Page):
     title = "More"
     tab_icon = "ellipsis"
-    sources = ("settings", "snapshot", "wifi", "vpn", "alerts", "ext")
+    sources = ("settings", "wifi", "vpn", "alerts", "ext")
 
     def paint(self, p):
         p.large_title("More")

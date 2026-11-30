@@ -6,6 +6,7 @@ alert), then runs under a spinner, and says how it went.
 """
 
 import math
+import queue
 import threading
 import time
 import traceback
@@ -21,6 +22,9 @@ VIEW_H = t.CONTENT_BOTTOM - t.CONTENT_TOP
 JITTER = 8           # px a finger may wander and still tap
 FLICK = 260.0        # px/s: a flick commits a page turn whatever the distance
 FRAME = 1 / 50
+# The router's news is drawn at most this often (seconds) while nothing moves: a page takes a
+# quarter of a second to paint on the Mudi's CPU.
+IDLE_REDRAW = 3.0
 
 
 def ease_out(p):
@@ -50,8 +54,18 @@ class Page:
     def paint(self, p):
         raise NotImplementedError
 
+    def signature(self):
+        """What the page shows, cheaply, when that's less than its sources (telemetry changes
+        every few seconds; the tiles' words don't): it's painted again only when this changes.
+        None: whenever one of its sources changes."""
+        return None
+
     def layer(self):
-        key = (self.store.version, self.version, self.app.minute)
+        sig = self.signature()
+        if sig is None:
+            versions = self.store.versions
+            sig = tuple(versions.get(k, 0) for k in self.sources)
+        key = (sig, self.version, self.app.minute, self.store.offline)
         if key != self._key:
             p = Painter()
             try:
@@ -84,6 +98,12 @@ class App:
         self.swallow = False
         self.last_touch = time.monotonic()
         self.alerts_seen = 0
+        # Set by what needs drawing at once (a touch, the power key); the router's updates are
+        # drawn at most once a second.
+        self.urgent = False
+        self.kick = threading.Event()
+        # From other threads (GL's monitor over ubus): "tap", "hold", "wake", "reload".
+        self.pending_keys = queue.Queue()
         self.stacks = [[cls(self)] for cls in tabs]
         self.tab = 0
         self.dirty = True
@@ -103,9 +123,10 @@ class App:
 
     # -- sleep, wake and the lock ---------------------------------------------------------
 
-    def sleep(self):
+    def sleep(self, why="timeout"):
         if self.asleep:
             return
+        print(f"screen: asleep ({why}) at {time.monotonic():.2f}", flush=True)
         self.asleep = True
         self.store.paused = True
         if self.display:
@@ -116,10 +137,11 @@ class App:
         self.dialog = None
         self.drag = None
 
-    def wake(self):
+    def wake(self, why="power key"):
         self.last_touch = time.monotonic()
         if not self.asleep:
             return
+        print(f"screen: awake ({why}) at {time.monotonic():.2f}", flush=True)
         self.asleep = False
         self.store.paused = False
         self.store.refresh()
@@ -128,11 +150,20 @@ class App:
             self.display.wake(self.settings.brightness if self.settings else 100)
 
     def power(self, kind):
+        self.urgent = True
+        now = time.monotonic()
         if kind == "tap":
+            # A second tap within a moment of the last turn is a repeat (bounce, or the press
+            # passed on twice), not a wish to turn straight back: seen on the Mudi as a wake
+            # undone a second later.
+            if now - getattr(self, "_last_turn", -10) < 1.2:
+                print(f"screen: tap ignored ({now - self._last_turn:.2f} s after the last)", flush=True)
+                return
+            self._last_turn = now
             if self.asleep:
-                self.wake()
+                self.wake("power key")
             else:
-                self.sleep()
+                self.sleep("power key")
         elif kind == "hold":
             self.wake()
             if not self.lock:
@@ -210,14 +241,14 @@ class App:
     # -- touch ----------------------------------------------------------------------------
 
     def handle(self, kind, x, y, ts):
+        if x is None or y is None:
+            return
+        if self.asleep:
+            # Dark is asleep: touches go nowhere, as on GL's screen. The power key wakes it.
+            return
         if kind == "down":
             self.last_touch = time.monotonic()
-        if self.asleep:
-            # A touch on a dark screen only wakes it.
-            if kind == "down":
-                self.wake()
-                self.swallow = True
-            return
+        self.urgent = True
         if self.swallow:
             if kind == "up":
                 self.swallow = False
@@ -352,6 +383,11 @@ class App:
         if minute != self.minute:
             self.minute = minute
             self.dirty = True
+        wanted = set(self.top.sources) | {"snapshot", "wan"}
+        if self.store.wanted != wanted:
+            # Poll what's on screen; the rest waits until its page opens.
+            self.store.wanted = wanted
+            self.store.wake.set()
         if self.store.version != self._shown_version:
             self._shown_version = self.store.version
             self.dirty = True
@@ -365,6 +401,22 @@ class App:
         if s and not s.always_on and not self.asleep and not self.busy \
                 and now - self.last_touch > s.timeout:
             self.sleep()
+        if self.display and now - getattr(self, "_bl_checked", 0) >= 2:
+            # Follow the backlight if something else switched it (GL's low-power monitor).
+            self._bl_checked = now
+            off = self.display.backlight_off()
+            if off is True and not self.asleep:
+                print("screen: asleep (backlight turned off elsewhere)", flush=True)
+                self.display.on = False
+                self.asleep = True
+                self.store.paused = True
+                self.dialog = None
+                self.drag = None
+                if self.settings and self.settings.passcode:
+                    from .lock import Lock
+                    self.lock = Lock(self.settings.passcode)
+            elif off is False and self.asleep:
+                self.wake("backlight turned on elsewhere")
         if self.lock and self.lock.moving():
             moving = True
         return moving or self.drag is not None
@@ -406,8 +458,8 @@ class App:
             self._page_at(img, self.top, 0)
             if self.pressed:
                 self._press(img, self.pressed)
-        self._status_bar(img)
-        self._tab_bar(img)
+        img.paste(self._status_bar_image(), (0, 0))
+        img.paste(self._tab_bar_image(), (0, t.CONTENT_BOTTOM))
         if self.store.offline and not self.dialog:
             self._banner(img, "GL-Link isn't answering", t.ORANGE)
         if self.toast:
@@ -443,6 +495,31 @@ class App:
         dr.rrect(mask, (0, y0 - box[1], w, y1 - box[1]), radius, 255)
         lit = Image.blend(img.crop(box), Image.new("RGB", (w, h), t.LABEL), 0.1)
         img.paste(lit, box[:2], mask)
+
+    def _status_bar_image(self):
+        """The status bar, drawn again only when what it shows changes."""
+        snap = self.store.get("snapshot") or {}
+        bat = snap.get("battery") or {}
+        live = next((s for s in snap.get("slots") or [] if s.get("active") and s.get("signal")), None)
+        sig = (live or {}).get("signal") or {}
+        wan = self.store.get("wan") or {}
+        wifi = any(i.get("kind") == "repeater" and i.get("online") for i in wan.get("interfaces") or [])
+        key = (self.minute, bat.get("percent"), bat.get("charging"), sig.get("bars"),
+               sig.get("network_type"), wifi)
+        if getattr(self, "_status_key", None) != key:
+            img = Image.new("RGB", (t.W, t.STATUS_H), t.BG)
+            self._status_bar(img)
+            self._status_img, self._status_key = img, key
+        return self._status_img
+
+    def _tab_bar_image(self):
+        unread = (self.store.get("snapshot") or {}).get("unread") or 0
+        key = (self.tab, unread)
+        if getattr(self, "_tab_key", None) != key:
+            img = Image.new("RGB", (t.W, t.H), t.BG)
+            self._tab_bar(img)
+            self._tab_img, self._tab_key = img.crop((0, t.CONTENT_BOTTOM, t.W, t.H)), key
+        return self._tab_img
 
     def _status_bar(self, img):
         dr.text(img, (16, 15), self.minute, (13, "semibold"))
@@ -548,37 +625,75 @@ class App:
         dr.text(img, (t.W / 2, y0 + 58), label, t.CAPTION, t.LABEL2, anchor="ms", max_w=w - 16)
 
 
-def run(app, panel, touch, power=None):
-    """The screen's loop: touches in, frames out; idle, it draws only on a change, and dark,
-    not at all."""
+def run(app, panel, touch, power=None, ubus_keys=None):
+    """The screen's loop. It waits for something to happen (a touch, the power key, the
+    router's news, the next minute), and draws only then: the router's news at most once a
+    second, a touch at once, an animation at 50 frames a second. Dark, it draws nothing and
+    wakes only for the power key.
+
+    `power` is the key read directly; it's started only if GL's low-power monitor doesn't pass
+    the key on over ubus (`ubus_keys`), so a press is never taken twice."""
     last = 0.0
     dark = False
+    started = time.monotonic()
     if app.display:
         app.display.wake(app.settings.brightness if app.settings else 100)
+    app.store.on_change = app.kick.set
+    direct = None
     while True:
         now = time.monotonic()
-        while power and not power.events.empty():
-            app.power(power.events.get_nowait())
+        via_ubus = ubus_keys is not None and ubus_keys.is_set()
+        if direct is None and power is not None and not via_ubus and now - started > 5:
+            direct, power = power(), None   # no word from GL's monitor: read the key itself
+        if direct is not None and via_ubus:
+            direct = None                   # GL's monitor brings it now: once is enough
+        while direct is not None and not direct.events.empty():
+            app.power(direct.events.get_nowait())
+        while not app.pending_keys.empty():
+            kind = app.pending_keys.get_nowait()
+            if kind == "reload":
+                app.reload_settings()
+            elif kind == "wake":
+                app.wake()
+            else:
+                app.power(kind)
         while not touch.events.empty():
             try:
                 app.handle(*touch.events.get_nowait())
             except Exception:
                 traceback.print_exc()
+        moving = app.step(now)
         if app.asleep:
             if not dark:
                 # Black before the panel sleeps: waking never flashes what was there.
                 panel.show(Image.new("RGB", (t.W, t.H), t.BG))
                 dark = True
-            app.step(now)
-            time.sleep(0.05)
+            app.kick.wait(5)
+            app.kick.clear()
             continue
-        dark = False
-        moving = app.step(now)
-        if moving or app.dirty:
-            if now - last >= FRAME or app.dirty:
+        if dark:
+            dark = False
+            app.urgent = True
+        if moving:
+            if now - last >= FRAME:
                 panel.show(app.frame())
-                app.dirty = False
+                app.dirty = app.urgent = False
                 last = now
             time.sleep(0.004)
-        else:
-            time.sleep(0.02)
+            continue
+        if app.dirty and (app.urgent or now - last >= IDLE_REDRAW):
+            panel.show(app.frame())
+            app.dirty = app.urgent = False
+            last = now
+            continue
+        # Nothing to do: sleep until something happens, a pending redraw is due, or the next
+        # minute (the clock, the screen timeout).
+        wait = 60 - time.localtime().tm_sec
+        if app.dirty:
+            wait = max(0.05, IDLE_REDRAW - (now - last))
+        if app.toast:
+            wait = min(wait, max(0.05, app.toast["until"] - now))
+        if app.settings and not app.settings.always_on:
+            wait = min(wait, max(0.5, app.settings.timeout - (now - app.last_touch)))
+        app.kick.wait(wait)
+        app.kick.clear()

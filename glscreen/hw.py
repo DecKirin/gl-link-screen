@@ -42,11 +42,16 @@ class Touch:
     """Reads the touch screen on its own thread; `events` gets ("down"|"move", x, y, t) and
     ("up", x, y, t)."""
 
-    def __init__(self, path="/dev/input/event0"):
+    def __init__(self, path="/dev/input/event0", kick=None):
         self.path = path
+        self.kick = kick
         self.events = queue.Queue()
         self.error = None
         threading.Thread(target=self._run, name="touch", daemon=True).start()
+
+    def _kick(self):
+        if self.kick:
+            self.kick()
 
     def _run(self):
         try:
@@ -65,6 +70,7 @@ class Touch:
             if typ == 0 and down and moved and x is not None and y is not None:
                 # SYN_REPORT: one position per report, however many axes changed.
                 self.events.put(("move", x, y, time.monotonic()))
+                self._kick()
                 moved = False
                 continue
             if typ != EV_ABS:
@@ -75,8 +81,9 @@ class Touch:
                 continue
             elif code == TRACKING:
                 if val == -1:
-                    if down and x is not None:
+                    if down and x is not None and y is not None:
                         self.events.put(("up", x, y, time.monotonic()))
+                        self._kick()
                     down, x, y = False, None, None
                 else:
                     down, x, y, moved = True, None, None, False
@@ -88,5 +95,6 @@ class Touch:
                     y = val
                 if first and x is not None and y is not None:
                     self.events.put(("down", x, y, time.monotonic()))
+                    self._kick()
                 elif not first:
                     moved = True

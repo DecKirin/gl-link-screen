@@ -11,11 +11,20 @@ class Overview(Page):
     tab_icon = "gauge"
     sources = ("snapshot", "wan", "health", "ext")
 
-    def paint(self, p):
+    def signature(self):
         snap = self.store.get("snapshot") or {}
         dev = snap.get("device") or {}
-        system = snap.get("system") or {}
+        return repr((dev.get("name"), dev.get("model"),
+                     [{k: v for k, v in tile.items() if not callable(v)} for tile in self._tiles()]))
+
+    def paint(self, p):
+        dev = (self.store.get("snapshot") or {}).get("device") or {}
         p.large_title(dev.get("name") or "Router", badge=dev.get("model"))
+        p.tiles(self._tiles())
+
+    def _tiles(self):
+        snap = self.store.get("snapshot") or {}
+        system = snap.get("system") or {}
         tiles = [self._internet(), self._battery(snap.get("battery"))]
         live = next((s for s in snap.get("slots") or [] if s.get("active")), None)
         tiles.append(slot_tile(self.app, live) if live else None)
@@ -27,7 +36,7 @@ class Overview(Page):
                       "detail": f"Firmware {system['firmware']}" if system.get("firmware") else ""})
         from .extensions import card_tiles
         tiles.extend(card_tiles(self.app))
-        p.tiles([x for x in tiles if x])
+        return [x for x in tiles if x]
 
     def _internet(self):
         wan = self.store.get("wan") or {}

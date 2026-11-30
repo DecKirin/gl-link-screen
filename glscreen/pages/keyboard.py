@@ -6,7 +6,7 @@ from .. import theme as t
 from ..app import Page
 
 LETTERS = ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
-SYMBOLS = ["1234567890", "-/:;()$&@\"", ".,?!'#%*+="]
+SYMBOLS = ["1234567890", "-/:;()$&@_", ".,?!~#%*+="]
 KEY_W, KEY_H, GAP = 21, 30, 2.5
 TOP = 120  # in the page; the field and title are above
 

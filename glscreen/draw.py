@@ -49,13 +49,18 @@ def rrect(img, box, r, fill):
     img.paste(solid, (x1 - r, y1 - r), m.transpose(Image.ROTATE_180))
 
 
-def circle(img, cx, cy, r, fill):
-    """An antialiased filled circle."""
-    size = max(1, round(r * 2))
+@lru_cache(maxsize=64)
+def _disc(size):
     big = Image.new("L", (size * SS, size * SS), 0)
     ImageDraw.Draw(big).ellipse((0, 0, size * SS - 1, size * SS - 1), fill=255)
-    m = big.resize((size, size), Image.LANCZOS)
-    img.paste(Image.new("RGB", (size, size), fill), (round(cx - size / 2), round(cy - size / 2)), m)
+    return big.resize((size, size), Image.LANCZOS)
+
+
+def circle(img, cx, cy, r, fill):
+    """An antialiased filled circle (its mask made once per size)."""
+    size = max(1, round(r * 2))
+    x, y = round(cx - size / 2), round(cy - size / 2)
+    img.paste(fill, (x, y, x + size, y + size), _disc(size))
 
 
 def clean(s):
@@ -83,6 +88,30 @@ def face(style, s=""):
     return t.cjk_font(size) if _is_cjk(s) else t.font(size, weight)
 
 
+def _font(key):
+    kind, size, weight = key
+    if kind == "icon":
+        return t.icon_font(size)
+    return t.cjk_font(size) if kind == "cjk" else t.font(size, weight)
+
+
+@lru_cache(maxsize=1500)
+def _glyphs(s, key, anchor):
+    """`s` rendered once as a mask, with where it sits from its anchor. FreeType is the
+    slowest thing on the router's CPU, and most text on the screen never changes."""
+    f = _font(key)
+    left, top, right, bottom = f.getbbox(s, anchor=anchor)
+    m = Image.new("L", (max(1, right - left), max(1, bottom - top)), 0)
+    ImageDraw.Draw(m).text((-left, -top), s, font=f, fill=255, anchor=anchor)
+    return m, left, top
+
+
+def _blit(img, xy, s, key, anchor, fill):
+    m, left, top = _glyphs(s, key, anchor)
+    x, y = round(xy[0]) + left, round(xy[1]) + top
+    img.paste(fill, (x, y, x + m.width, y + m.height), m)
+
+
 @lru_cache(maxsize=2048)
 def fit(s, style, max_w):
     """`s`, cut with an ellipsis to fit `max_w` pixels."""
@@ -102,21 +131,30 @@ def fit(s, style, max_w):
 def text(img, xy, s, style=t.BODY, fill=t.LABEL, anchor="ls", max_w=None):
     """Draws `s` (anchor as Pillow's: l/m/r and a/m/s/d); returns its width."""
     s = fit(clean(s), style, max_w)
-    f = face(style, s)
-    ImageDraw.Draw(img).text(xy, s, font=f, fill=fill, anchor=anchor)
-    return f.getlength(s)
+    if not s:
+        return 0
+    size, weight = style
+    key = ("cjk", size, None) if _is_cjk(s) else ("latin", size, weight)
+    _blit(img, xy, s, key, anchor, fill)
+    return _length(s, key)
+
+
+@lru_cache(maxsize=2048)
+def _length(s, key):
+    return _font(key).getlength(s)
 
 
 def width(s, style=t.BODY):
     s = clean(s)
-    return face(style, s).getlength(s)
+    size, weight = style
+    return _length(s, ("cjk", size, None) if _is_cjk(s) else ("latin", size, weight))
 
 
 def icon(img, cx, cy, name, size=14, fill=t.LABEL):
     ch = t.ICONS.get(name)
     if ch is None:
         return
-    ImageDraw.Draw(img).text((cx, cy), ch, font=t.icon_font(size), fill=fill, anchor="mm")
+    _blit(img, (cx, cy), ch, ("icon", size, None), "mm", fill)
 
 
 def bars(img, x, base, on, total=4, h=10, fill=t.LABEL, dim=None):

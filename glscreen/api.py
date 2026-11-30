@@ -32,6 +32,8 @@ class Client:
         self.token = token
         self.timeout = timeout
         self.ctx = None
+        self._conn = None
+        self._conn_lock = threading.Lock()
         if base.startswith("https"):
             # gllinkd's own self-signed certificate, pinned: trusted for this and nothing else.
             self.ctx = ssl.create_default_context(cafile=cert)
@@ -59,7 +61,42 @@ class Client:
             raise ApiError("GL-Link isn't answering.") from e
 
     def get(self, path):
-        return self.call("GET", path)
+        """A read over one kept-alive connection: a TLS handshake costs the router's CPU far
+        more than the request. (Changes go one connection each, from their own threads.)"""
+        import http.client
+        with self._conn_lock:
+            for attempt in (1, 2):
+                try:
+                    if self._conn is None:
+                        u = urllib.parse.urlsplit(self.base)
+                        if u.scheme == "https":
+                            self._conn = http.client.HTTPSConnection(
+                                u.hostname, u.port or 443, timeout=self.timeout, context=self.ctx)
+                        else:
+                            self._conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=self.timeout)
+                    self._conn.request("GET", path, headers={"Authorization": f"Bearer {self.token}"})
+                    r = self._conn.getresponse()
+                    raw = r.read()
+                    if r.status >= 400:
+                        try:
+                            message = json.loads(raw).get("message")
+                        except Exception:
+                            message = None
+                        if not message and r.status == 503:
+                            message = "GL-Link is still reading the router. Try again in a moment."
+                        raise ApiError(message or f"GL-Link said no ({r.status}).", r.status)
+                    return json.loads(raw) if raw else None
+                except ApiError:
+                    raise
+                except (OSError, http.client.HTTPException, ValueError) as e:
+                    try:
+                        if self._conn:
+                            self._conn.close()
+                    except OSError:
+                        pass
+                    self._conn = None
+                    if attempt == 2:
+                        raise ApiError("GL-Link isn't answering.") from e
 
     def post(self, path, body=None):
         return self.call("POST", path, body if body is not None else {})
@@ -189,6 +226,10 @@ class Store:
         self.paused = False
         self.live = False          # the events stream is up
         self.live_alerts = []      # alerts raised since the screen started
+        self.on_change = None      # called (from another thread) when something changed
+        self.versions = {}         # per source: pages repaint only for what they show
+        # What's polled: the visible page's sources and the status bar's. None: everything.
+        self.wanted = None
         self.events = Events(client)
         threading.Thread(target=self._run, name="store", daemon=True).start()
         threading.Thread(target=self._listen, name="events", daemon=True).start()
@@ -220,6 +261,7 @@ class Store:
         kind, data = ev.get("type"), ev.get("data")
         with self.lock:
             snap = dict(self.data.get("snapshot") or {})
+            touched = "snapshot"
             if kind == "battery.changed":
                 snap["battery"] = data
             elif kind == "cellular.changed":
@@ -228,23 +270,35 @@ class Store:
                 snap["system"] = data
             elif kind == "wifi.changed":
                 self.data["wifi"] = data
+                touched = "wifi"
             elif kind == "ext.changed":
                 exts = [x for x in (self.data.get("ext") or []) if x.get("id") != data.get("id")]
                 exts.append(data)
                 self.data["ext"] = sorted(exts, key=lambda x: x.get("name", ""))
+                touched = "ext"
             elif kind == "alert.raised":
                 self.live_alerts.append(data)
                 self.updated.pop("alerts", None)
+                touched = "alerts"
             elif kind and kind.startswith("sms."):
+                # The poller reads them again, at once.
                 self.updated.pop("sms", None)
                 self.updated.pop("snapshot", None)
+                touched = None
             else:
                 return
-            if snap:
-                self.data["snapshot"] = snap
-            self.version += 1
             self.last_ok = time.monotonic()
+            if touched == "snapshot":
+                # Telemetry repeats itself often: an unchanged snapshot redraws nothing.
+                touched = None if self.data.get("snapshot") == snap else touched
+                if touched:
+                    self.data["snapshot"] = snap
+            if touched:
+                self.version += 1
+                self.versions[touched] = self.versions.get(touched, 0) + 1
         self.wake.set()
+        if touched and self.on_change:
+            self.on_change()
 
     def get(self, key, default=None):
         with self.lock:
@@ -266,6 +320,8 @@ class Store:
             if not self.paused:
                 now = time.monotonic()
                 for key, (path, every) in SOURCES.items():
+                    if self.wanted is not None and key not in self.wanted:
+                        continue
                     if self.live:
                         every = LIVE_EVERY.get(key, every)
                     if now - self.updated.get(key, -1e9) < every:
@@ -282,6 +338,9 @@ class Store:
                             if self.data.get(key) != value:
                                 self.data[key] = value
                                 self.version += 1
+                                self.versions[key] = self.versions.get(key, 0) + 1
+                                if self.on_change:
+                                    self.on_change()
                             self.errors.pop(key, None)
                         else:
                             # 503 "collecting": keep what was there, try again soon. 404: this

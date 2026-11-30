@@ -21,7 +21,7 @@ def conversations(sms):
 class Messages(Page):
     title = "Messages"
     tab_icon = "message-square"
-    sources = ("sms", "snapshot")
+    sources = ("sms",)
 
     def paint(self, p):
         convs = conversations(self.store.get("sms"))

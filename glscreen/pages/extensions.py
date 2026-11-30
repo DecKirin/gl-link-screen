@@ -108,7 +108,7 @@ class Extension(Page):
                     "off": "It's turned off. Turn it on in GL-Link."}.get(ext.get("state"), ""), t.ORANGE)
             return
         ents = ext.get("entities") or []
-        controls = [e for e in ents if e.get("kind") in ("switch", "choice")]
+        controls = [e for e in ents if e.get("kind") in ("switch", "choice", "text")]
         readings = [e for e in ents if e.get("kind") == "reading"]
         buttons = [e for e in ents if e.get("kind") == "button"]
         if controls:
@@ -133,9 +133,22 @@ class Extension(Page):
         if e["kind"] == "switch":
             on = bool(e.get("value"))
             row.update(switch=on, on_switch=lambda: self._switch(ext, e, not on))
+        elif e["kind"] == "text":
+            row.update(value=e.get("value") or "Not Set",
+                       tap=(lambda: self._type(ext, e)) if live else None)
         else:
             row.update(value=shown(e), tap=(lambda: self.app.push(Choice(self.app, ext["id"], e["id"]))) if live else None)
         return row
+
+    def _type(self, ext, e):
+        """A text control (a subscription URL): typed on the keyboard; never prefilled when
+        it holds a secret."""
+        from .keyboard import Keyboard
+
+        def done(text):
+            self.app.pop()
+            set_entity(self.app, ext, e, text.strip())
+        self.app.push(Keyboard(self.app, e["name"], "Save", done, secret=False, min_len=1))
 
     def _switch(self, ext, e, on):
         if not on and e.get("confirm"):

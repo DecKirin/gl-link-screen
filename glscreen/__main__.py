@@ -45,8 +45,14 @@ def main():
     from .hw import Panel, Touch
     from .power import Display, GlScreenObject, PowerKey, Settings
     app = App(store, TABS, Settings(), Display())
-    GlScreenObject(on_reload=app.reload_settings, on_wake=app.wake)
-    run(app, Panel(args.fb), Touch(args.touch), PowerKey(args.power_key))
+
+    def on_key(kind):
+        app.pending_keys.put(kind)
+        app.kick.set()
+
+    obj = GlScreenObject(on_reload=lambda: on_key("reload"), on_wake=lambda: on_key("wake"), on_key=on_key)
+    run(app, Panel(args.fb), Touch(args.touch, kick=app.kick.set),
+        lambda: PowerKey(args.power_key, kick=app.kick.set), ubus_keys=obj.registered)
 
 
 def preview(app, store, out):
